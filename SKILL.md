@@ -2,7 +2,7 @@
 name: dense-doc
 description: 编写、重构、压缩或归档高信息密度的持久化 Markdown 技术文档、架构规范、记忆归档与跨 Agent 任务交接产物。当用户要求精简长篇文档、消除冗余套话与历史兼容包袱、降低上下文开销或生成供下游 Agent 消费的结构化文档时触发。不用于日常简短对话回复。
 metadata:
-  version: "0.1.0"
+  version: "0.1.1"
 ---
 
 # 高信息密度 Markdown 文档与核验协议 (`dense-doc`)
@@ -43,14 +43,14 @@ metadata:
 在启动任何子智能体前，必须先通过本地静态指标门禁（`<50ms`）：
 
 ```bash
-# 场景 A：重构/压缩已有冗长文档（启用 M1 压缩率 CR<=0.50 门禁与变形字面量提示）
+# 场景 A：重构/压缩已有文档（默认 --max-cr auto 按原文 AST 水分画像自适应计算上限，也可用 --max-cr <float> 指定）
 node <skill_base_dir>/scripts/audit_density.mts --target <target.md> --source <source.md>
 
 # 场景 B：直接新建高密文档或交接产物（核验 M2 结构化率、M3 解耦度、M4 密度卫生、M5 快照纯净度）
 node <skill_base_dir>/scripts/audit_density.mts --target <target.md>
 ```
 
-- **门禁指标**：`M1` 压缩率 `CR <= 0.50`（有原文时）；`M2` 结构化率 `SR >= 0.70` 且单段散文 `<= 65` tokens；`M3` 实体重复耦合 `ERI = 0`；`M4` 套话与伪表格/稀疏表 `= 0`；`M5` 历史包袱与备份文件 `= 0`。
+- **门禁指标**：`M1` 自适应压缩率 `CR <= AdaptiveMaxCR`（有原文时按 `PROSE_HEAVY / MIXED_STRUCTURED / CODE_HEAVY / ALREADY_DENSE` 四类 AST 画像动态定界，已达标原文幂等上限为 `1.0`）；`M2` 结构化率 `SR >= 0.70` 且单段散文 `<= 65` tokens；`M3` 实体重复耦合 `ERI = 0`；`M4` 套话与伪表格/稀疏表 `= 0`；`M5` 历史包袱与备份文件 `= 0`。
 - **失败处置**：若退出码非 `0`，按输出行号逐项定点修补并重跑，直至输出 `[PASS]`。记录脚本提示的 `ADVISORY_PROBE_TARGETS`（原文出现但译文字面变形的数值/路径），作为下一步盲测重点。
 
 ### 3. 空白上下文子智能体盲读验收（语义保真门禁）

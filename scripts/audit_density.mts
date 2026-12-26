@@ -17,9 +17,22 @@ import { parseArgs } from 'node:util';
 // Types ( strictly erasable TypeScript syntax — no enum / namespace )
 // ---------------------------------------------------------------------------
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.1.1';
 
 export type MetricId = 'M1_CR' | 'M2_STRUCTURE' | 'M3_COUPLING' | 'M4_HYGIENE' | 'M5_SNAPSHOT';
+
+export type MaxCrSpec = 'auto' | number;
+
+export type SourceProfile = 'ALREADY_DENSE' | 'CODE_HEAVY' | 'MIXED_STRUCTURED' | 'PROSE_HEAVY';
+
+export interface SourceCompressibility {
+  readonly profile: SourceProfile;
+  readonly adaptiveMaxCr: number;
+  readonly lockedTokens: number;
+  readonly compactStructTokens: number;
+  readonly compressibleTokens: number;
+  readonly purgedChangelogTokens: number;
+}
 
 export type ViolationCode =
   | 'CR_EXCEEDED'
@@ -49,7 +62,7 @@ export interface Violation {
 }
 
 export interface AuditThresholds {
-  readonly maxCr: number;
+  readonly maxCr: MaxCrSpec;
   readonly minSr: number;
   readonly minTokensForSr: number;
   readonly maxProseTokens: number;
@@ -88,6 +101,9 @@ export interface AuditMetrics {
   readonly targetLines: number;
   readonly sourceTokens: number | null;
   readonly compressionRatio: number | null;
+  readonly effectiveMaxCr: number | null;
+  readonly maxCrMode: 'auto' | 'manual' | null;
+  readonly sourceCompressibility: SourceCompressibility | null;
   readonly structuralTokens: number;
   readonly bodyTokens: number;
   readonly structuralRatio: number;
@@ -108,7 +124,7 @@ export interface AuditReport {
 }
 
 export const DEFAULT_THRESHOLDS: AuditThresholds = {
-  maxCr: 0.50,
+  maxCr: 'auto',
   minSr: 0.70,
   minTokensForSr: 100,
   maxProseTokens: 65,
@@ -477,6 +493,153 @@ const CJK_STOP_SPLIT_RE =
   /[^\p{Script=Han}]+|的|了|在|是|和|与|或|及|对|将|把|被|从|向|当|时|后|前|中|内|外|上|下|至|由|为|以|按|含|无|非|不|未|已|仅|只|都|均|也|还|又|再|更|最|各|该|此|其|每|某|进行|通过|使用|采用|支持|包含|或者|以及|如果|那么|否则|需要|必须|禁止|严禁|不得|可以|能够|自动|直接|统一|分别|其中|对于|关于/gu;
 
 // ---------------------------------------------------------------------------
+// Source AST Compressibility Profiler (Deterministic Adaptive MaxCR)
+// ---------------------------------------------------------------------------
+
+export function computeSourceCompressibility(
+  sourceContent: string,
+  thresholds: AuditThresholds = DEFAULT_THRESHOLDS,
+): SourceCompressibility {
+  const sourceAudit = auditMarkdown(sourceContent, {
+    targetPath: '<source>',
+    siblingFiles: [],
+    thresholds: { ...thresholds, maxCr: 'auto' },
+  });
+  const sourceTokens = Math.max(1, sourceAudit.metrics.targetTokens);
+  const sourceBlocks = parseMarkdownAst(sourceContent);
+  const dirtyLines = new Set<number>(sourceAudit.violations.map((v) => v.line));
+
+  const hasViolationInRange = (startLine: number, endLine: number): boolean => {
+    for (let ln = startLine; ln <= endLine; ln++) {
+      if (dirtyLines.has(ln)) return true;
+    }
+    return false;
+  };
+
+  let lockedTokens = 0;
+  let compactStructTokens = 0;
+  let compressibleTokens = 0;
+  let purgedChangelogTokens = 0;
+  let budget = 0;
+
+  let inChangelogSection = false;
+  let changelogLevel = 7;
+
+  for (const b of sourceBlocks) {
+    if (b.kind === 'hr') continue;
+
+    if (b.kind === 'heading') {
+      if (CHANGELOG_HEADING_RE.test(stripInlineCode(b.rawText))) {
+        inChangelogSection = true;
+        changelogLevel = b.level;
+        purgedChangelogTokens += b.tokens;
+        compressibleTokens += b.tokens;
+        continue;
+      }
+      if (inChangelogSection && b.level <= changelogLevel) {
+        inChangelogSection = false;
+      }
+      if (inChangelogSection) {
+        purgedChangelogTokens += b.tokens;
+        compressibleTokens += b.tokens;
+      } else {
+        compactStructTokens += b.tokens;
+        budget += b.tokens * 0.95;
+      }
+      continue;
+    }
+
+    if (inChangelogSection) {
+      purgedChangelogTokens += b.tokens;
+      compressibleTokens += b.tokens;
+      continue;
+    }
+
+    switch (b.kind) {
+      case 'frontmatter':
+      case 'code':
+      case 'refdef':
+        lockedTokens += b.tokens;
+        budget += b.tokens * 1.0;
+        break;
+      case 'table':
+        if (hasViolationInRange(b.startLine, b.endLine)) {
+          compressibleTokens += b.tokens;
+          budget += b.tokens * 0.70;
+        } else {
+          compactStructTokens += b.tokens;
+          budget += b.tokens * 0.92;
+        }
+        break;
+      case 'list':
+        for (const item of b.items) {
+          const itemProseTok = estimateTokens(stripInlineCode(item.text));
+          const itemDirty = dirtyLines.has(item.line);
+          if (itemProseTok <= 35 && !itemDirty) {
+            compactStructTokens += item.tokens;
+            budget += item.tokens * 0.92;
+          } else if (itemProseTok <= thresholds.maxListItemTokens) {
+            compressibleTokens += item.tokens;
+            budget += item.tokens * 0.68;
+          } else {
+            compressibleTokens += item.tokens;
+            budget += item.tokens * 0.48;
+          }
+        }
+        break;
+      case 'prose': {
+        compressibleTokens += b.tokens;
+        const proseDirty = hasViolationInRange(b.startLine, b.endLine);
+        if (b.tokens > thresholds.maxProseTokens || proseDirty) {
+          budget += b.tokens * 0.45;
+        } else if (b.tokens > 35) {
+          budget += b.tokens * 0.62;
+        } else {
+          budget += b.tokens * 0.85;
+        }
+        break;
+      }
+    }
+  }
+
+  // Idempotence guarantee: if source already satisfies M2-M5 with high structural ratio, never force destructive compression
+  if (sourceAudit.pass && sourceAudit.metrics.structuralRatio >= thresholds.minSr) {
+    return {
+      profile: 'ALREADY_DENSE',
+      adaptiveMaxCr: 1.0,
+      lockedTokens,
+      compactStructTokens,
+      compressibleTokens,
+      purgedChangelogTokens,
+    };
+  }
+
+  const nonLocked = Math.max(0, sourceTokens - lockedTokens);
+  const minPossibleTokens = lockedTokens + nonLocked * 0.30;
+  const rawMaxCr = (Math.max(minPossibleTokens, budget) + 0.05 * sourceTokens) / sourceTokens;
+  const floorCr = Math.max(0.35, minPossibleTokens / sourceTokens);
+  const adaptiveMaxCr = Number(Math.min(0.95, Math.max(floorCr, rawMaxCr)).toFixed(3));
+
+  let profile: SourceProfile;
+  if (lockedTokens / sourceTokens >= 0.45) {
+    profile = 'CODE_HEAVY';
+  } else if ((lockedTokens + compactStructTokens) / sourceTokens >= 0.45) {
+    profile = 'MIXED_STRUCTURED';
+  } else {
+    profile = 'PROSE_HEAVY';
+  }
+
+  return {
+    profile,
+    adaptiveMaxCr,
+    lockedTokens,
+    compactStructTokens,
+    compressibleTokens,
+    purgedChangelogTokens,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Core Audit Engine
 // ---------------------------------------------------------------------------
 
@@ -507,13 +670,36 @@ export function auditMarkdown(
       ? Number((targetTokens / sourceTokens).toFixed(3))
       : null;
 
+  const sourceCompressibility =
+    options.sourceContent !== undefined
+      ? computeSourceCompressibility(options.sourceContent, thresholds)
+      : null;
+
+  const maxCrMode: 'auto' | 'manual' | null =
+    options.sourceContent === undefined
+      ? null
+      : thresholds.maxCr === 'auto'
+        ? 'auto'
+        : 'manual';
+
+  const effectiveMaxCr: number | null =
+    options.sourceContent === undefined
+      ? null
+      : thresholds.maxCr === 'auto'
+        ? (sourceCompressibility?.adaptiveMaxCr ?? 0.50)
+        : thresholds.maxCr;
+
   // --- M1: Token Compression Efficiency ---
-  if (compressionRatio !== null && compressionRatio > thresholds.maxCr) {
+  if (compressionRatio !== null && effectiveMaxCr !== null && compressionRatio > effectiveMaxCr) {
+    const modeDesc =
+      maxCrMode === 'auto' && sourceCompressibility !== null
+        ? `自适应上限 ${effectiveMaxCr} (原文画像: ${sourceCompressibility.profile})`
+        : `指定上限 ${effectiveMaxCr}`;
     violations.push({
       metric: 'M1_CR',
       code: 'CR_EXCEEDED',
       line: 1,
-      message: `Token 压缩率 CR=${compressionRatio} 超过上限 ${thresholds.maxCr} (${targetTokens}/${sourceTokens} tokens)`,
+      message: `Token 压缩率 CR=${compressionRatio} 超过${modeDesc} (${targetTokens}/${sourceTokens} tokens)`,
     });
   }
 
@@ -932,6 +1118,9 @@ export function auditMarkdown(
       targetLines,
       sourceTokens,
       compressionRatio,
+      effectiveMaxCr,
+      maxCrMode,
+      sourceCompressibility,
       structuralTokens,
       bodyTokens,
       structuralRatio,
@@ -951,9 +1140,13 @@ export function auditMarkdown(
 
 export function formatCompactReport(report: AuditReport): string {
   const m = report.metrics;
+  const crTag =
+    m.maxCrMode === 'auto' && m.sourceCompressibility !== null
+      ? `auto:${m.sourceCompressibility.profile}`
+      : 'manual';
   const crPart =
-    m.compressionRatio !== null && m.sourceTokens !== null
-      ? `CR=${m.compressionRatio} (${m.targetTokens}/${m.sourceTokens} tok, <=${report.thresholds.maxCr})`
+    m.compressionRatio !== null && m.sourceTokens !== null && m.effectiveMaxCr !== null
+      ? `CR=${m.compressionRatio} (${m.targetTokens}/${m.sourceTokens} tok, <=${m.effectiveMaxCr} ${crTag})`
       : `Tokens=${m.targetTokens}`;
   const header = `[${report.pass ? 'PASS' : 'FAIL'}] ${report.targetPath} | ${crPart} | SR=${m.structuralRatio} (>=${report.thresholds.minSr}) | MaxProse=${m.maxProseBlockTokens} (<=${report.thresholds.maxProseTokens}) | ERI=${m.coupledEntityCount} | Hygiene=${m.hygieneIssueCount} | Snapshot=${m.snapshotIssueCount}`;
 
@@ -1061,7 +1254,7 @@ function runSelfTest(): boolean {
     detail: `violations=${r3.violations.map((v) => v.code).join(',')}`,
   });
 
-  // Test 4: Dense clean target paired against bloated source MUST pass all M1-M5 gates & emit advisory hints
+  // Test 4: Dense clean target paired against bloated source MUST pass adaptive PROSE_HEAVY gate & emit advisory hints
   const r4 = auditMarkdown(denseGoodTarget, {
     targetPath: 'dense.md',
     sourceContent: bloatedSource,
@@ -1069,8 +1262,12 @@ function runSelfTest(): boolean {
     siblingFiles: ['dense.md'],
   });
   checks.push({
-    name: 'Pass clean native high-density Markdown & emit advisory probe literals',
-    ok: r4.pass && (r4.metrics.compressionRatio ?? 1) <= 0.5 && r4.advisoryProbeTargets.includes('5000 毫秒'),
+    name: 'Adaptive PROSE_HEAVY gate passes dense target & emits advisory probe literals',
+    ok:
+      r4.pass &&
+      r4.metrics.sourceCompressibility?.profile === 'PROSE_HEAVY' &&
+      (r4.metrics.effectiveMaxCr ?? 1) <= 0.52 &&
+      r4.advisoryProbeTargets.includes('5000 毫秒'),
     detail: formatCompactReport(r4),
   });
 
@@ -1090,6 +1287,136 @@ function runSelfTest(): boolean {
     name: 'Zero false-positives on inline code & fenced code examples',
     ok: r5.pass,
     detail: r5.pass ? '0 false positives' : formatCompactReport(r5),
+  });
+
+  // Test 6: Idempotence — an ALREADY_DENSE document paired against itself MUST get adaptiveMaxCr=1.0 and PASS
+  const r6 = auditMarkdown(denseGoodTarget, {
+    targetPath: 'dense.md',
+    sourceContent: denseGoodTarget,
+    sourcePath: 'dense.md',
+    siblingFiles: ['dense.md'],
+  });
+  checks.push({
+    name: 'Idempotence: ALREADY_DENSE source resolves adaptiveMaxCr=1.0 and passes CR=1.0',
+    ok:
+      r6.pass &&
+      r6.metrics.sourceCompressibility?.profile === 'ALREADY_DENSE' &&
+      r6.metrics.effectiveMaxCr === 1.0,
+    detail: formatCompactReport(r6),
+  });
+
+  // Test 7: CODE_HEAVY source protects literal code blocks without forcing destructive deletion
+  const codeBlock = [
+    '```ts',
+    'export interface ShardLeaseConfig {',
+    '  readonly ttlMs: number;',
+    '  readonly renewIntervalMs: number;',
+    '  readonly clockSkewGraceMs: number;',
+    '  readonly maxRetriesBeforeDlq: number;',
+    '  readonly dlqSubject: string;',
+    '  readonly compressionThresholdBytes: number;',
+    '}',
+    'export const DEFAULT_LEASE_CONFIG: ShardLeaseConfig = {',
+    '  ttlMs: 30_000,',
+    '  renewIntervalMs: 10_000,',
+    '  clockSkewGraceMs: 2_000,',
+    '  maxRetriesBeforeDlq: 4,',
+    '  dlqSubject: "dlq.scheduler.exhausted",',
+    '  compressionThresholdBytes: 65_536,',
+    '};',
+    '```',
+  ].join('\n');
+  const codeHeavySource = [
+    '# 租约配置契约',
+    '',
+    codeBlock,
+    '',
+    '需要注意的是，在当前的分布式调度背景下，为了能够更好地防止脑裂写入，工作节点必须按照上述配置结构体进行心跳续期操作，当失联总时长超过有效期与时钟宽限期之和即 32000 毫秒时，协调器会将栅栏纪元自增并重新派发任务。',
+  ].join('\n');
+  const codeHeavyDense = [
+    '# 租约配置契约',
+    '',
+    codeBlock,
+    '',
+    '- 失联判定: 未收心跳 `> 32s` (`ttlMs + clockSkewGraceMs`) 时，协调器将栅栏纪元 `+1` 并重派分片。',
+  ].join('\n');
+  const r7 = auditMarkdown(codeHeavyDense, {
+    targetPath: 'code-heavy-dense.md',
+    sourceContent: codeHeavySource,
+    sourcePath: 'code-heavy-raw.md',
+    siblingFiles: ['code-heavy-dense.md'],
+  });
+  checks.push({
+    name: 'Adaptive CODE_HEAVY gate preserves code blocks (CR>0.70 allowed when prose dehydrated)',
+    ok:
+      r7.pass &&
+      r7.metrics.sourceCompressibility?.profile === 'CODE_HEAVY' &&
+      (r7.metrics.compressionRatio ?? 0) > 0.65,
+    detail: formatCompactReport(r7),
+  });
+
+  // Test 8: MIXED_STRUCTURED source (existing clean table + 1 bloated prose section) computes mid-range maxCr
+  const cleanTablePart = [
+    '# 存储引擎参数与刷盘契约',
+    '',
+    '| 参数名 | 默认值 | 单位 | 约束说明 |',
+    '|---|---|---|---|',
+    '| `flush_records` | `500` | 条 | 单批累计触发刷盘上限 |',
+    '| `flush_interval` | `15` | 秒 | 定时兜底刷盘周期 |',
+    '| `lz4_threshold` | `64` | KiB | 启用 lz4 压缩的最小原始载荷 |',
+    '| `max_retries` | `4` | 次 | 投递死信队列前的最大重试次数 |',
+  ].join('\n');
+  const mixedSource = [
+    cleanTablePart,
+    '',
+    '值得特别强调的是，当存储层接收到工作节点发来的检查点写入请求时，系统会对请求携带的栅栏纪元进行单调性比对处理；当请求纪元小于当前已记录的纪元时，系统必须直接拒绝覆盖并返回 `ERR_STALE_EPOCH` 与 `HTTP 412` 状态码，以便于能够彻底阻断旧节点脏写。',
+  ].join('\n');
+  const mixedDense = [
+    cleanTablePart,
+    '',
+    '- 栅栏校验: `req.epoch < current_epoch` 时禁覆盖，返回 `ERR_STALE_EPOCH` (`HTTP 412`)。',
+  ].join('\n');
+  const r8 = auditMarkdown(mixedDense, {
+    targetPath: 'mixed-dense.md',
+    sourceContent: mixedSource,
+    sourcePath: 'mixed-raw.md',
+    siblingFiles: ['mixed-dense.md'],
+  });
+  checks.push({
+    name: 'Adaptive MIXED_STRUCTURED gate passes ~0.70 CR without harming existing clean tables',
+    ok:
+      r8.pass &&
+      r8.metrics.sourceCompressibility?.profile === 'MIXED_STRUCTURED' &&
+      (r8.metrics.compressionRatio ?? 0) > 0.55,
+    detail: formatCompactReport(r8),
+  });
+
+  // Test 9: Sloppy compression on PROSE_HEAVY still fails auto gate, and manual --max-cr override works
+  const sloppyDense = [
+    denseGoodTarget,
+    '- 补充说明一: 工作节点在启动阶段与运行阶段都需要持续维持上游认证中心的公钥同步状态并监控延迟指标。',
+    '- 补充说明二: 当监控系统观察到连续拒绝请求时应当触发告警通知值班工程师及时排查上游认证服务状态。',
+  ].join('\n');
+  const r9Auto = auditMarkdown(sloppyDense, {
+    targetPath: 'sloppy.md',
+    sourceContent: bloatedSource,
+    siblingFiles: ['sloppy.md'],
+  });
+  const r9Manual = auditMarkdown(denseGoodTarget, {
+    targetPath: 'dense.md',
+    sourceContent: bloatedSource,
+    siblingFiles: ['dense.md'],
+    thresholds: { maxCr: 0.38 },
+  });
+  checks.push({
+    name: 'Auto PROSE_HEAVY rejects sloppy compression & manual maxCr override enforces custom bound',
+    ok:
+      !r9Auto.pass &&
+      r9Auto.violations.some((v) => v.code === 'CR_EXCEEDED') &&
+      !r9Manual.pass &&
+      r9Manual.metrics.maxCrMode === 'manual' &&
+      r9Manual.metrics.effectiveMaxCr === 0.38,
+    detail: `autoCR=${r9Auto.metrics.compressionRatio}/${r9Auto.metrics.effectiveMaxCr}, manualMax=${r9Manual.metrics.effectiveMaxCr}`,
   });
 
   let allOk = true;
@@ -1113,7 +1440,7 @@ function printHelp(): void {
       'Options:',
       '  -t, --target <path>            Target Markdown file to audit',
       '  -s, --source <path>            Optional original file before compression (enables M1 CR & advisory probe list)',
-      '      --max-cr <float>           Max token compression ratio T_target/T_source (default: 0.50)',
+      '      --max-cr <auto|float>      Max token compression ratio: "auto" (default, AST-adaptive) or explicit float',
       '      --min-sr <float>           Min structural token ratio (default: 0.70, active when body >= 100 tok)',
       '      --max-prose <int>          Max tokens in a single prose block (default: 65)',
       '      --max-table-sparsity <f>   Max empty cell ratio in tables (default: 0.30)',
@@ -1185,8 +1512,22 @@ function main(): void {
     sourceContent = fs.readFileSync(values.source, 'utf8');
   }
 
+  let parsedMaxCr: MaxCrSpec | undefined;
+  if (values['max-cr'] !== undefined) {
+    if (values['max-cr'] === 'auto') {
+      parsedMaxCr = 'auto';
+    } else {
+      const n = Number(values['max-cr']);
+      if (Number.isNaN(n) || n <= 0) {
+        console.error(`Invalid --max-cr value "${values['max-cr']}": expected "auto" or a positive number`);
+        process.exit(2);
+      }
+      parsedMaxCr = n;
+    }
+  }
+
   const thresholdsPatch: Partial<AuditThresholds> = {
-    ...(values['max-cr'] !== undefined ? { maxCr: Number(values['max-cr']) } : {}),
+    ...(parsedMaxCr !== undefined ? { maxCr: parsedMaxCr } : {}),
     ...(values['min-sr'] !== undefined ? { minSr: Number(values['min-sr']) } : {}),
     ...(values['max-prose'] !== undefined ? { maxProseTokens: Number(values['max-prose']) } : {}),
     ...(values['max-table-sparsity'] !== undefined

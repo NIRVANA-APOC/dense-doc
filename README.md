@@ -23,7 +23,7 @@ ln -sfn "$(pwd)" ~/.agents/skills/dense-doc
 node scripts/audit_density.mts --version
 node scripts/audit_density.mts --selftest
 
-# 成对压缩核验（含 M1 压缩率 CR<=0.50 门禁与变形字面量盲测提示）
+# 成对压缩核验（默认 --max-cr auto 按原文 AST 水分画像自适应计算压缩上限，支持 --max-cr <float> 覆盖）
 node scripts/audit_density.mts --target <dense.md> --source <raw.md>
 
 # 独立高密文档核验（M2 结构化率/散文墙 + M3 解耦度 + M4 密度卫生 + M5 快照纯净度）
